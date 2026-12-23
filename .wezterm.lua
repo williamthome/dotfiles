@@ -60,24 +60,36 @@ config.keys = {
 	},
 }
 
+if wezterm.target_triple:find("linux") then
+	-- Tabs live in a mux server run by systemd (see .config/systemd/user), so
+	-- they survive the window closing or crashing. The desktop launcher attaches
+	-- to it with `wezterm connect unix`; plain `wezterm start` stays separate.
+	config.unix_domains = {
+		{
+			name = "unix",
+			serve_command = { "systemctl", "--user", "start", "wezterm-mux-server.service" },
+		},
+	}
+end
+
+-- Only for `wezterm start`: `connect` does not fire this event.
 wezterm.on("gui-startup", function(cmd)
-	local args = {}
-	if cmd then
-		args = cmd.args
-	end
-
-	local project_dir = "$HOME/git"
-	local _, editor_pane, window = mux.spawn_window({
+	cmd = cmd or {}
+	mux.spawn_window({
 		workspace = "code",
-		cwd = project_dir,
-		args = args,
+		cwd = cmd.cwd or wezterm.home_dir .. "/git",
+		args = cmd.args,
 	})
+	mux.set_active_workspace("code")
+end)
 
-	window:gui_window():maximize()
-
-	editor_pane:activate()
-
-	mux.set_active_workspace = "code"
+-- For both `start` and `connect`.
+wezterm.on("gui-attached", function()
+	for _, window in ipairs(mux.all_windows()) do
+		if window:get_workspace() == mux.get_active_workspace() then
+			window:gui_window():maximize()
+		end
+	end
 end)
 
 wezterm.on("trigger-password-input", function(_, pane)

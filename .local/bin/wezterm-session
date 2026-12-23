@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Save WezTerm's tabs and splits to disk, and rebuild them later.
+
+  wezterm-session save                 snapshot the current layout
+  wezterm-session restore [--dry-run]  rebuild the last snapshot
+  wezterm-session show                 print the last snapshot
+
+Panes that were running Claude Code resume the same conversation, unless it is
+still open elsewhere. Any other command is typed at the prompt but NOT run, so
+nothing with side effects starts by itself. Terminal output is never saved.
+
+Uses the mux server when it is running, otherwise the open WezTerm window.
+"""
+import argparse, glob, json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "wezterm"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "wezterm-session"
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+LAST = STATE / "last.json"
+KEEP = 10  # snapshots kept from before each restore
+SHELLS = {"bash", "zsh", "fish", "sh"}
+
+
+def alive(sock):
+    import socket
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(str(sock))
+            return True
+        except OSError:
+            return False
+
+
+def find_socket():
+    guis = sorted(glob.glob(str(RUNTIME / "gui-sock-*")), key=os.path.getmtime, reverse=True)
+    return next((s for s in [RUNTIME / "sock", *guis] if alive(s)), None)
+
+
+def cli(sock, *args, stdin=None):
+    env = {**os.environ, "WEZTERM_UNIX_SOCKET": str(sock)}
+    env.pop("WEZTERM_PANE", None)
+    r = subprocess.run(["wezterm", "cli", "--no-auto-start", *map(str, args)], env=env,
+                       input=stdin, text=True, capture_output=True, timeout=20)
+    if r.returncode:
+        raise RuntimeError(f"wezterm cli {args[0]}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def claude_sessions():
+    """Map the pid of each live Claude Code process to its session id."""
+    out = {}
+    for f in CLAUDE.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            if "claude" in Path(f"/proc/{d['pid']}/cmdline").read_text():
+                out[d["pid"]] = d["sessionId"]
+        except (OSError, ValueError, KeyError):
+            pass
+    return out
+
+
+def tty_info(tty, claudes):
+    """Return (shell's directory, Claude session id, foreground command) for a tty."""
+    r = subprocess.run(["ps", "-o", "pid=,pgid=,sid=,tpgid=,comm=", "-t", tty.removeprefix("/dev/")],
+                       text=True, capture_output=True)
+    cwd = session = command = None
+    for line in r.stdout.splitlines():
+        pid, pgid, sid, tpgid, comm = line.split(None, 4)
+        try:
+            if pid == sid:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            if pid == pgid == tpgid:
+                session = claudes.get(int(pid))
+                if not (pid == sid and comm.lstrip("-") in SHELLS):
+                    argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+                    command = shlex.join(argv.rstrip("\0").split("\0"))
+        except OSError:
+            pass
+    if session or (command and (not command.isprintable() or len(command) > 500)):
+        command = None
+    return cwd, session, command
+
+
+def write_json(path, data):
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def save(_):
+    sock = find_socket()
+    if not sock:
+        return  # WezTerm is not running: keep the last snapshot
+    claudes, windows = claude_sessions(), {}
+    for p in json.loads(cli(sock, "list", "--format", "json")):
+        cwd, session, command = tty_info(p.get("tty_name") or "?", claudes)
+        tab = windows.setdefault(p["window_id"], {}).setdefault(
+            p["tab_id"], {"title": p["tab_title"], "panes": []})
+        tab["panes"].append({
+            "x": p["left_col"], "y": p["top_row"],
+            "w": p["size"]["cols"], "h": p["size"]["rows"],
+            "active": p["is_active"], "cwd": cwd or str(Path.home()),
+            "title": p["title"], "claude": session, "command": command})
+    if windows:
+        write_json(LAST, {"saved": time.strftime("%F %T"),
+                          "windows": [list(t.values()) for t in windows.values()]})
+
+
+def split_plan(panes):
+    """Turn pane rectangles into nested splits: a pane, or (side, percent, a, b)."""
+    if len(panes) == 1:
+        return panes[0]
+    for pos, size, side in (("x", "w", "--right"), ("y", "h", "--bottom")):
+        lo, hi = min(p[pos] for p in panes), max(p[pos] + p[size] for p in panes)
+        for cut in sorted({p[pos] for p in panes} - {lo}):
+            a = [p for p in panes if p[pos] + p[size] <= cut]
+            b = [p for p in panes if p[pos] >= cut]
+            if len(a) + len(b) == len(panes):
+                percent = min(95, max(5, round(100 * (hi - cut) / (hi - lo))))
+                return side, percent, split_plan(a), split_plan(b)
+    return panes[0]  # overlapping, e.g. a zoomed pane; caller adds the rest as tabs
+
+
+def leaves(plan):
+    return [plan] if isinstance(plan, dict) else leaves(plan[2]) + leaves(plan[3])
+
+
+def directory(pane):
+    return pane["cwd"] if os.path.isdir(pane["cwd"]) else str(Path.home())
+
+
+def restore(opts):
+    if not LAST.exists():
+        print("nothing saved yet")
+        return
+    snap = json.loads(LAST.read_text())
+    if opts.dry_run:
+        show(opts)
+        return
+    sock = RUNTIME / "sock" if opts.wait else find_socket()
+    for _ in range(100 if opts.wait else 0):
+        if alive(sock):
+            break
+        time.sleep(0.1)
+    if not sock or not alive(sock):
+        sys.exit("WezTerm is not running")
+
+    # Keep the snapshot: the next save replaces last.json.
+    write_json(STATE / f"restored-{time.strftime('%Y%m%d-%H%M%S')}.json", snap)
+    for old in sorted(STATE.glob("restored-*.json"))[:-KEEP]:
+        old.unlink()
+
+    before = json.loads(cli(sock, "list", "--format", "json"))
+    placed, focus = [], []
+
+    def build(plan, pane_id):
+        if isinstance(plan, dict):
+            placed.append((plan, pane_id))
+            return
+        side, percent, a, b = plan
+        new = cli(sock, "split-pane", "--pane-id", pane_id, side, "--percent", percent,
+                  "--cwd", directory(leaves(b)[0]))
+        build(a, pane_id)
+        build(b, new)
+
+    for tabs in snap["windows"]:
+        first = None
+        queue = [(t["title"], t["panes"]) for t in tabs]
+        while queue:
+            title, panes = queue.pop(0)
+            plan = split_plan(panes)
+            used = leaves(plan)
+            rest = [p for p in panes if not any(p is u for u in used)]
+            if rest:
+                queue.insert(0, (title, rest))
+            where = ["--pane-id", first] if first else ["--new-window"]
+            root = cli(sock, "spawn", *where, "--cwd", directory(used[0]))
+            first = first or root
+            if title:
+                cli(sock, "set-tab-title", "--pane-id", root, title)
+            build(plan, root)
+            focus += [i for p, i in placed if p["active"] and any(p is u for u in used)]
+        if first:
+            focus.append(first)
+
+    time.sleep(1)  # let the shells start
+    live = set(claude_sessions().values())
+    for pane, pane_id in placed:
+        if pane["claude"] and re.fullmatch(r"[0-9a-f-]{36}", pane["claude"]):
+            text = f"claude --resume {pane['claude']}"
+            text += "" if pane["claude"] in live else "\r"
+        else:
+            text = pane["command"]
+        if text:
+            cli(sock, "send-text", "--pane-id", pane_id, "--no-paste", stdin=text)
+    for pane_id in focus:
+        cli(sock, "activate-pane", "--pane-id", pane_id)
+    if opts.replace:  # drop the empty shell a new mux server starts with
+        for p in before:
+            cli(sock, "kill-pane", "--pane-id", p["pane_id"])
+    print(f"restored {len(placed)} panes from {snap['saved']}")
+
+
+def show(_):
+    if not LAST.exists():
+        print("nothing saved yet")
+        return
+    snap = json.loads(LAST.read_text())
+    print("saved", snap["saved"])
+    for w, tabs in enumerate(snap["windows"], 1):
+        for t, tab in enumerate(tabs, 1):
+            print(f"window {w} tab {t}: {tab['title'] or '(untitled)'}")
+            for p in tab["panes"]:
+                what = f"claude {p['claude']}" if p["claude"] else p["command"] or "shell"
+                print(f"   {p['w']}x{p['h']}+{p['x']}+{p['y']}  {p['cwd']}  [{what}]")
+
+
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+sub = ap.add_subparsers(required=True)
+sub.add_parser("save").set_defaults(run=save)
+sub.add_parser("show").set_defaults(run=show)
+r = sub.add_parser("restore")
+r.add_argument("--dry-run", action="store_true", help="only show what would be restored")
+r.add_argument("--wait", action="store_true", help="wait for the mux server (used by its service)")
+r.add_argument("--replace", action="store_true", help="close the panes that were open before")
+r.set_defaults(run=restore)
+opts = ap.parse_args()
+opts.run(opts)

@@ -1,0 +1,8 @@
+[Unit]
+Description=Save WezTerm tabs and splits
+# Do not overwrite the snapshot while it is being restored.
+After=wezterm-mux-server.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wezterm-session save

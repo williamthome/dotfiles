@@ -1,0 +1,16 @@
+[Unit]
+Description=WezTerm mux server (keeps tabs alive without a window)
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/wezterm-mux-server
+# "-": a failed restore must not stop the terminal from starting.
+ExecStartPost=-%h/.local/bin/wezterm-session restore --wait --replace
+# When the kernel kills one runaway process for memory, keep everything else.
+# The default (stop) takes the whole terminal down with it.
+OOMPolicy=continue
+Restart=on-failure
+TimeoutStartSec=120
+
+[Install]
+WantedBy=graphical-session.target
